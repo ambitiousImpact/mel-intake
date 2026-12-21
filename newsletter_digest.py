@@ -75,7 +75,8 @@ def fetch_recent(token: str, base_id: str, table: str, days: int) -> list[dict]:
     url = f"{mel.AIRTABLE_API}/{base_id}/{table}"
     while True:
         params = {"pageSize": 100, "fields[]": ["Subject", "From", "Date", "Raw email",
-                                                 "Organization", "Email link", "Source Msg TS"]}
+                                                 "Organization", "Email link", "Source Msg TS",
+                                                 "What's covered"]}
         if offset:
             params["offset"] = offset
         r = requests.get(url, headers=mel.airtable_headers(token), params=params, timeout=30)
@@ -83,6 +84,9 @@ def fetch_recent(token: str, base_id: str, table: str, days: int) -> list[dict]:
         body = r.json()
         for rec in body.get("records", []):
             f = rec.get("fields", {})
+            # Stub rows newsletter intake keeps for emails that aren't newsletters.
+            if (f.get("What's covered") or "").startswith(mel.NOT_NEWSLETTER_PREFIX):
+                continue
             if f.get("Date") and f["Date"] >= cutoff:
                 # Fallback link target when the email has no public "view in browser" URL:
                 # the Airtable row itself (holds the recovered full copy + "What's covered").

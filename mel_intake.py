@@ -451,6 +451,12 @@ def html_to_text(raw_html: str, max_chars: int = 20000) -> str:
     return text[:max_chars]
 
 
+# Newsletter intake keeps a stub row (no email copy) for an email that isn't a newsletter, so
+# it isn't checked again on every run; its "What's covered" starts with this, and the digest
+# leaves such rows out.
+NOT_NEWSLETTER_PREFIX = "Not a newsletter"
+
+
 def is_contentless(raw: str) -> bool:
     """True if a body is just an HTML-only placeholder stub with no real content.
 

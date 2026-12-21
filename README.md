@@ -207,6 +207,19 @@ the email is inside the lookback window (or use `--since-days N`). `mel_intake.p
 - **Newsletter emails** arrive as Slack email-integration posts — the `subject`, `from`, and
   `plain_text` body are inline in the message's `files[]`. Google "forwarding confirmation"
   emails are skipped.
+- **Where they come from:** research@charityentrepreneurship.com is subscribed to the
+  charities' newsletters, and one Gmail filter on it forwards everything to #mel-intake's
+  email address (Skip Inbox), except Google account emails, calendar invites and sign-up
+  confirmations or welcomes, which stay in research@'s inbox for whoever subscribed to click.
+  Since Dec 2026 the filter names no senders, so a new charity's first email comes through
+  with no edits. Its query: `deliveredto:research@charityentrepreneurship.com -from:google.com
+  -filename:ics -subject:(confirm OR confirmed OR confirmation OR verify OR subscribing OR
+  subscribed OR unsubscribed OR welcome OR bienvenue OR bienvenido)`.
+- **Not every forwarded email is a newsletter.** The summary call also says whether the email
+  was sent to a mailing list. One written to AIM in particular (a question, a pitch, an
+  application) or an account email gets a stub row with no copy of the email and "What's
+  covered" = "Not a newsletter, so not imported: <what it is>", so it isn't checked again;
+  the digest leaves those rows out. When unsure, the model counts it as a newsletter.
 - **HTML-only newsletters** (MailerLite, some Mailchimp setups) send only a "can't display
   HTML — view in browser" stub in the plain-text part. When intake sees such a stub it
   downloads the full HTML (Slack keeps it, fetched with the same user token) and converts it

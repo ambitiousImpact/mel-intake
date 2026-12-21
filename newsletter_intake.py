@@ -2,12 +2,17 @@
 """
 Newsletter intake: charity newsletters forwarded into #mel-intake -> Airtable "Newsletters".
 
-Morgan forwards newsletter subscriptions (from research@charityentrepreneurship.com) into
-#mel-intake via Slack's email-to-channel integration. Those land as Slackbot messages whose
+The research@charityentrepreneurship.com inbox is subscribed to charity newsletters, and a
+Gmail filter there forwards everything it receives into #mel-intake via Slack's
+email-to-channel integration, except Google account emails, calendar invites and sign-up
+confirmations or welcomes (by subject). Those land as Slackbot messages whose
 `files[]` contains a `filetype:"email"` object carrying `subject`, `from`, and the full
 `plain_text` body inline. This job reads them, skips Google forwarding-confirmation emails,
 summarises each newsletter with Claude Sonnet 4.6, and upserts one row per newsletter into
-the Airtable Newsletters table — deduped on "Source Msg TS" (the Slack message ts).
+the Airtable Newsletter Intake table, deduped on "Source Msg TS" (the Slack message ts).
+The same Claude call checks the email really is a newsletter: anything written to AIM in
+particular (a question, a pitch) or an account email gets only a stub row with no copy of
+the email, whose "What's covered" starts "Not a newsletter", and the digest leaves it out.
 Newsletters that already have a row with a summary are skipped, so each one is summarised
 once; clear a row's "What's covered" and the next run redoes it.
 
@@ -143,7 +148,18 @@ NEWSLETTER_SYSTEM = (
     "Respond with ONLY a JSON object — no prose, no code fences — with exactly these keys:\n"
     '  "organization_name": string or null  (the org the newsletter is from, e.g. "Fish Welfare Initiative")\n'
     '  "whats_covered": string  (2-4 VERY short bullet points, each starting with "- " on its own line; '
-    "each a brief phrase under ~10 words, not a full sentence; only the most important items)"
+    "each a brief phrase under ~10 words, not a full sentence; only the most important items)\n"
+    '  "is_newsletter": true or false  (true if an organisation sent this to its mailing list or '
+    "supporters: a newsletter, update, appeal, blog-post alert, job or event announcement, or a "
+    "welcome email that carries real news about the organisation. A newsletter someone forwarded "
+    "(subject starting Fwd:) is still true. false if it was written to AIM or its research team "
+    "in particular (a personal message, question, reply, cold sales pitch, job application or "
+    "meeting invitation), or is an account or system email with no news in it (confirm your "
+    "subscription, thanks for subscribing, you have unsubscribed, security alert, password, "
+    "receipt, calendar invite). If the body is only a placeholder saying the email can't be "
+    "displayed and to view it in a browser, true. When unsure, true.)\n"
+    '  "not_newsletter_reason": string  (when is_newsletter is false, a few words on what it is '
+    'instead, e.g. "subscription confirmation" or "question to the research team"; otherwise "")'
 )
 
 
@@ -179,6 +195,9 @@ def _parse_json(text: str) -> dict:
     out = {
         "organization_name": data.get("organization_name") or None,
         "whats_covered": (data.get("whats_covered") or "").strip(),
+        # Only an explicit false drops an email, so a reply missing the key never loses one.
+        "is_newsletter": data.get("is_newsletter") is not False,
+        "not_newsletter_reason": (data.get("not_newsletter_reason") or "").strip(),
     }
     return out
 
@@ -276,7 +295,7 @@ def main() -> int:
         except Exception as e:
             log.warning("Could not load Charities for linking (%s).", e)
 
-    records, errors = [], 0
+    records, errors, not_newsletters = [], 0, 0
     for p in posts:
         sender = f"{p['sender_name']} <{p['sender_addr']}>".strip()
         body = p["body"]
@@ -320,6 +339,24 @@ def main() -> int:
             errors += 1
             continue
 
+        slack_link = f"https://{workspace}.slack.com/archives/{intake_channel}/p{p['ts'].replace('.', '')}"
+        if not s["is_newsletter"]:
+            # research@ forwards everything it receives (Dec 2026 filter), so a personal email
+            # or a sign-up confirmation can land here. Keep only a stub row: no copy of the
+            # email, so it never reaches the roundup, and the row stops it being checked again.
+            reason = s["not_newsletter_reason"] or "not sent to a mailing list"
+            log.info("Not a newsletter, so not imported: %r from %s (%s).", p["subject"], sender, reason)
+            not_newsletters += 1
+            records.append({
+                "Subject": p["subject"],
+                "Date": p["date"],
+                "From": sender,
+                "What's covered": f"{mel.NOT_NEWSLETTER_PREFIX}, so not imported: {reason}",
+                "Source Msg TS": p["ts"],
+                "Slack link": slack_link,
+            })
+            continue
+
         fields = {
             "Subject": p["subject"],
             "Date": p["date"],
@@ -328,7 +365,7 @@ def main() -> int:
             "Raw email": body[:90000],  # recovered/plain-text copy (Airtable long-text limit ~100k)
             "Email link": mel.clean_public_link(browser_link),
             "Source Msg TS": p["ts"],
-            "Slack link": f"https://{workspace}.slack.com/archives/{intake_channel}/p{p['ts'].replace('.', '')}",
+            "Slack link": slack_link,
         }
         rec_id = mel.match_charity(s.get("organization_name"), None, charities)
         if rec_id:
@@ -349,8 +386,9 @@ def main() -> int:
             log.error("ALERT: Airtable upsert failed (%s).", e)
             return 1
 
-    log.info("Done. newsletters=%d skipped=%d errors=%d%s",
-             len(records), skipped, errors, " (dry-run: nothing written)" if args.dry_run else "")
+    log.info("Done. newsletters=%d not_newsletters=%d skipped=%d errors=%d%s",
+             len(records) - not_newsletters, not_newsletters, skipped, errors,
+             " (dry-run: nothing written)" if args.dry_run else "")
     if errors:
         # Fail the run so GitHub emails Aidan. Failed emails are retried while they're inside the
         # lookback window, but a lasting cause otherwise hides behind green runs: from Oct 2026 the
