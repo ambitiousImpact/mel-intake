@@ -11,6 +11,16 @@ API**.
 
 ---
 
+## If Aidan is unavailable: what stops, and what to do
+
+**What stops:** all four jobs, once Aidan's Slack or Airtable account is closed. The summaries also stop if the prepaid Anthropic credit runs out. Until then, everything carries on by itself on GitHub.
+
+**How you'd notice:** no Monday newsletter roundup in Slack, and red crosses in the [Actions tab](https://github.com/ambitiousImpact/mel-intake/actions). GitHub only emails Aidan about failed runs.
+
+**What to do:** before his accounts are closed, make new versions of the three keys in [Secrets & config](#secrets--config) on a colleague's accounts, and paste them over the old ones in Settings → Secrets and variables → Actions. Then, in the Actions tab, run "MEL intake" and "Newsletter intake" to check they work. (The other two post to Slack as soon as you run them.)
+
+**AIM staff:** for everything else he set up, see [what stops without him, and what to do](https://github.com/ambitiousImpact/aim-automations#if-aidan-is-suddenly-unavailable-what-stops-and-what-to-do). It's private, so if the link doesn't open, ask AIM's operations team for access to AIM's GitHub.
+
 ## The four jobs
 
 | Job | Script | What it does | Schedule | Output |
