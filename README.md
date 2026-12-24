@@ -17,7 +17,7 @@ API**.
 
 **How you'd notice:** no Monday newsletter roundup in Slack, and red crosses in the [Actions tab](https://github.com/ambitiousImpact/mel-intake/actions). GitHub only emails Aidan about failed runs.
 
-**What to do:** before his accounts are closed, make new versions of the three keys in [Secrets & config](#secrets--config) on a colleague's accounts, and paste them over the old ones in Settings → Secrets and variables → Actions. Then, in the Actions tab, run "MEL intake" and "Newsletter intake" to check they work. (The other two post to Slack as soon as you run them.)
+**What to do:** before his accounts are closed, make new versions of the three keys in [Secrets & config](#secrets--config) on a colleague's accounts, and paste them over the old ones in Settings → Secrets and variables → Actions. Leave the fourth secret there, `PRIVATE_ORGS`, as it is: it isn't tied to his accounts, and the jobs won't run without it. Then, in the Actions tab, run "MEL intake" and "Newsletter intake" to check they work. (The other two post to Slack as soon as you run them.)
 
 **AIM staff:** for everything else he set up, see [what stops without him, and what to do](https://github.com/ambitiousImpact/aim-automations#if-aidan-is-suddenly-unavailable-what-stops-and-what-to-do). It's private, so if the link doesn't open, ask AIM's operations team for access to AIM's GitHub.
 
@@ -31,7 +31,7 @@ API**.
 | **Coverage check** | `charity_newsletter_check.py` | Flags active charities we've had **no** newsletter from | Quarterly | DM → **Morgan Fairless** |
 
 All four share one input channel (**#mel-intake**) and one Airtable base, and use the same
-three secrets.
+three keys. The first three also need the [private organisations](#private-organisations) list.
 
 ---
 
@@ -64,7 +64,8 @@ three secrets.
   `import mel_intake` for its Slack, Airtable, and helper functions.
 
 Authorisation is simply "who can post to #mel-intake": any thread link or forwarded
-newsletter that lands there is processed. No allowlist, no emoji trigger.
+newsletter that lands there is processed, unless it mentions a
+[private organisation](#private-organisations). No allowlist, no emoji trigger.
 
 ---
 
@@ -73,8 +74,10 @@ newsletter that lands there is processed. No allowlist, no emoji trigger.
 ```
 mel_intake.py                     # thread intake + shared Slack/Airtable/Anthropic helpers
 newsletter_intake.py              # newsletter -> Newsletter Intake table
-newsletter_digest.py              # weekly digest -> #aim-staff
+newsletter_digest.py              # weekly digest -> #aim-staff, #aim-community
 charity_newsletter_check.py       # quarterly coverage check -> DM Morgan
+private_orgs.py                   # the private organisations check
+test_private_orgs.py              # its tests: python3 -m unittest
 requirements.txt                  # requests, anthropic, pypdf
 .env.example                      # secret/config template (for local runs)
 com.aidanalexander.melintake.plist# optional macOS launchd job for the thread bot (legacy)
@@ -122,13 +125,14 @@ in the coverage check, to enumerate active charities (`Status = Active`).
 
 ## Secrets & config
 
-Three secrets (names identical whether in a local `.env` or as GitHub Actions repo secrets):
+Four secrets (names identical whether in a local `.env` or as GitHub Actions repo secrets):
 
 | Secret | What |
 |---|---|
 | `SLACK_USER_TOKEN` | `xoxp-…` user token from the "Mel intake" Slack app |
 | `ANTHROPIC_API_KEY` | for Claude Sonnet 4.6 summaries |
 | `AIRTABLE_API_KEY` | Airtable PAT with `data.records:read` + `write` on the base |
+| `PRIVATE_ORGS` | names to keep out of everything: see [Private organisations](#private-organisations). Locally, a file instead: `~/.aim-private/private-orgs.txt` |
 
 Everything else (base/table IDs, channel IDs, model, schedules, lookback windows) has
 sensible defaults baked into the scripts and can be overridden by env vars — see
@@ -149,7 +153,7 @@ PDFs; without it the roundup still posts, the run goes red and the log says
 Repo: **github.com/ambitiousImpact/mel-intake** (public; secrets stay hidden), in AIM's GitHub organisation
 so colleagues can share ownership. It moved there from Aidan's own account on 2026-12-09.
 
-1. The three secrets are set under **Settings → Secrets and variables → Actions**.
+1. The four secrets are set under **Settings → Secrets and variables → Actions**.
 2. Each job has its own workflow (see the repo layout). They run on cron and can also be
    run on demand: **Actions tab → pick the workflow → Run workflow**.
 3. Schedules (cron is **UTC**; `TZ=Europe/London` is set so any date logic uses London time):
@@ -185,8 +189,8 @@ the "Captured" confirmations (Airtable rows still dedupe). To use it instead:
 
 ## Running / testing locally
 
-Install deps once: `pip install -r requirements.txt`. Provide the three secrets via a local
-`~/.mel-intake/.env` (copy `.env.example`). Every script supports `--dry-run` (does the work
+Install deps once: `pip install -r requirements.txt`. Provide the three keys via a local
+`~/.mel-intake/.env` (copy `.env.example`), and the private organisations list as a file. Every script supports `--dry-run` (does the work
 but writes nothing / posts nothing) and prints what it *would* do:
 
 ```bash
@@ -201,6 +205,31 @@ updates existing rows, and newsletter intake skips newsletters that already have
 To have one summarised again, clear its `What's covered` cell; the next run redoes it while
 the email is inside the lookback window (or use `--since-days N`). `mel_intake.py` posts a threaded
 **"🤖 … Captured to the Airtable"**-style reply once per intake message (tracked in state).
+
+---
+
+## Private organisations
+
+Some organisations must not appear in Airtable, Slack or this repo at all. `private_orgs.py`
+holds the check and the `PRIVATE_ORGS` secret holds the names, one per line:
+
+- A line is a name, web domain, acronym or Slack user ID. Capitals, accents and punctuation
+  don't matter, and only whole words count.
+- A line starting `unless` is an exception to the line above it, for an acronym that two
+  organisations share. Lines starting `#` are comments.
+
+What it does:
+
+- **Newsletter intake** drops an email whose subject, sender, text or attachments mention a
+  name on the list, before Claude reads it. No row is written.
+- **Thread intake** passes over a thread that does, with no row and no reply.
+- **Weekly digest** leaves out any row, file or section that does, in both channels.
+- **With no list, all three stop** with an error, so a missing secret can't let a name through.
+
+Run logs in this repo are **public**, so on GitHub the scripts print `[hidden]` instead of any
+organisation name, email subject or file name, and don't say when something was dropped. Run
+them locally to see the details. **Never put a real name in the code, a test, a commit
+message or an issue here.**
 
 ---
 
@@ -241,10 +270,10 @@ the email is inside the lookback window (or use `--since-days N`). `mel_intake.p
   "Charity newsletter roundup" message with the org sections in its thread (split into
   replies under Slack's ~4,000-character limit).
 - **#aim-community** is shared beyond AIM (~530 people), so the digest only posts charities
-  matched to a MEL Charities record whose `Undercover?` field is blank. Anything else
-  ("Yes", "Private research report", an org not matched to a charity) stays out, as does any
-  section that names an undercover charity. **Keep `Undercover?` in MEL current** (the
-  website base's checkbox mirrors it by hand), especially for new animal charities. Links
+  whose `AIM affiliation` in MEL is "AIM-promoted". Anything else ("AIM-black", "Unique",
+  "TBD", blank, an org not matched to a charity) stays out, as does any section that names an
+  "AIM-black" (undercover) charity. **Keep `AIM affiliation` in MEL current**, especially for
+  new animal charities. Links
   there go only to public web versions, never Airtable; an org whose email has no web version
   is shown unlinked. Set `MEL_COMMUNITY_CHANNEL=""` to stop posting there.
 - **Every email is linked or attached:** an email with a web version is linked (an org's
@@ -259,7 +288,7 @@ the email is inside the lookback window (or use `--since-days N`). `mel_intake.p
   attached PDF reports (first ~12k chars, `MEL_PDF_TEXT_MAXCHARS`) into the summary and
   `Raw email`, because some charities (FEM) send a short cover note with the real update
   attached. To check without posting: Actions → **Newsletter digest** → Run workflow with
-  `dry_run` ticked, or locally `MEL_DIGEST_SAVE_DIR=<dir> python3 newsletter_digest.py --dry-run`.
+  `dry_run` ticked (the public log shows counts, not the text), or locally `MEL_DIGEST_SAVE_DIR=<dir> python3 newsletter_digest.py --dry-run`.
 - **Web-version links:** Mailchimp emails without a "view in browser" link get their web
   version from the account and campaign ids in the unsubscribe link, and Mailchimp's
   subscriber id (`e=`) is stripped from links so they open the generic copy, not AIM's own.

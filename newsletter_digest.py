@@ -9,9 +9,10 @@ channel gets a one-line "Charity newsletter roundup" message with the org sectio
 thread, each org headed by a link to its "view in browser" page so people can read it.
 
 #aim-staff gets every org, falling back to the org's Airtable row when an email has no web
-version. #aim-community is shared beyond AIM, so it only gets charities matched to a MEL
-Charities record whose "Undercover?" field is blank, links only to public pages, and drops
-any section that names an undercover charity.
+version. #aim-community is shared beyond AIM, so it only gets charities whose "AIM affiliation"
+in MEL is "AIM-promoted", links only to public pages, and drops any section that names an
+undercover ("AIM-black") charity. Neither channel gets anything that mentions an organisation
+AIM keeps private (private_orgs.py).
 
 Every email is either linked or attached (Aidan, Nov 2026): one with a web version is
 linked; one without is attached to the thread as a PDF of the full email (rendered with
@@ -37,6 +38,8 @@ from pathlib import Path
 
 import requests
 import mel_intake as mel  # shared Slack send, Airtable helpers, charity list, env loading
+import private_orgs
+from private_orgs import hidden
 
 log = logging.getLogger("newsletter_digest")
 
@@ -98,16 +101,17 @@ def fetch_recent(token: str, base_id: str, table: str, days: int) -> list[dict]:
     return out
 
 
-def charity_privacy(token: str, base_id: str, table: str) -> tuple[dict, set]:
-    """Return ({MEL Charities record id: name}, {ids of charities that mustn't be named publicly}).
+def charity_affiliations(token: str, base_id: str, table: str) -> tuple[dict, set, private_orgs.Names]:
+    """Return ({MEL Charities record id: name}, {ids of charities AIM promotes}, names of undercover ones).
 
-    A charity is private when its "Undercover?" field holds anything but "No" ("Yes",
-    "Private research report", ...). The AIM website base mirrors this field by hand.
+    From MEL's "AIM affiliation": only "AIM-promoted" charities may go in #aim-community, so one
+    marked "Unique" or "TBD", or not marked at all, stays out. "AIM-black" means undercover: its
+    name mustn't appear there even in another charity's news.
     """
     url = f"{mel.AIRTABLE_API}/{base_id}/{table}"
-    names, private, offset = {}, set(), None
+    names, promoted, undercover, offset = {}, set(), [], None
     while True:
-        params = {"pageSize": 100, "fields[]": ["Name", "Undercover?"]}
+        params = {"pageSize": 100, "fields[]": ["Name", "AIM affiliation"]}
         if offset:
             params["offset"] = offset
         r = requests.get(url, headers=mel.airtable_headers(token), params=params, timeout=30)
@@ -117,12 +121,16 @@ def charity_privacy(token: str, base_id: str, table: str) -> tuple[dict, set]:
             f = rec.get("fields") or {}
             if f.get("Name"):
                 names[rec["id"]] = f["Name"]
-            if (f.get("Undercover?") or "").strip().lower() not in ("", "no"):
-                private.add(rec["id"])
+            affiliation = (f.get("AIM affiliation") or "").strip().lower()
+            if affiliation == "aim-promoted":
+                promoted.add(rec["id"])
+            elif affiliation == "aim-black" and f.get("Name"):
+                # "The Example Institute (TEI)" -> "Example Institute", which is how others would write it
+                undercover.append(re.sub(r"^the\s+|\s*\([^)]*\)\s*$", "", f["Name"].strip(), flags=re.I))
         offset = body.get("offset")
         if not offset:
             break
-    return names, private
+    return names, promoted, private_orgs.Names(undercover)
 
 
 def linked_ids(row: dict) -> list[str]:
@@ -333,9 +341,10 @@ def file_name(org: str, subject: str) -> str:
     return base[:90].rstrip(" .-") + ".pdf"
 
 
-def org_files(name: str, g: dict, intake_channel: str, problems: list) -> list[dict]:
+def org_files(name: str, g: dict, intake_channel: str, problems: list, private: private_orgs.Names) -> list[dict]:
     """Files to put under an org: a PDF of each email that has no web version, and every report
-    the emails came with. Each is {name, data, text (None if unreadable), kind}."""
+    the emails came with, leaving out any that mentions a private organisation. Each is {name,
+    data, text (None if unreadable), kind}."""
     out = []
     for row in g["rows"]:
         needs_pdf = not mel.clean_public_link(row.get("Email link") or "")
@@ -343,7 +352,7 @@ def org_files(name: str, g: dict, intake_channel: str, problems: list) -> list[d
         email = slack_email(intake_channel, ts) if ts else None
         if not email:
             if needs_pdf:
-                problems.append(f"{name}: couldn't find {row.get('Subject')!r} in #mel-intake")
+                problems.append(f"couldn't find email {ts or '(no Source Msg TS)'} ({hidden(name)}) in #mel-intake")
             continue
         if needs_pdf:
             try:
@@ -351,18 +360,18 @@ def org_files(name: str, g: dict, intake_channel: str, problems: list) -> list[d
                 out.append({"name": file_name(name, row.get("Subject") or "email"), "data": data,
                             "text": text, "kind": "email"})
             except Exception as e:
-                problems.append(f"{name}: couldn't make a PDF of {row.get('Subject')!r} ({e})")
+                problems.append(f"couldn't make a PDF of email {ts} ({hidden(name)}): {hidden(e)}")
         for a in email.get("attachments") or []:
             fn = a.get("filename") or ""
             if not fn.lower().endswith(REPORT_EXTS) or not a.get("url"):
                 continue
             data = mel.download_slack_file(a["url"], max_bytes=50_000_000)
             if not data:
-                problems.append(f"{name}: couldn't download the attached {fn!r}")
+                problems.append(f"couldn't download a file attached to email {ts} ({hidden(name)})")
                 continue
             text = mel.pdf_to_text(data, 500_000) if fn.lower().endswith(".pdf") else ""
             out.append({"name": fn, "data": data, "text": text or None, "kind": "report"})
-    return out
+    return [f for f in out if not private.mentioned_in(f["name"], f["text"])]
 
 
 def attachment_note(files: list[dict]) -> str:
@@ -389,9 +398,9 @@ def files_comment(name: str, files: list[dict]) -> str:
     return f"📎 *{name}*: " + " and ".join(bits)
 
 
-def community_safe(files: list[dict], private_names: list[str]) -> list[dict]:
+def community_safe(files: list[dict], undercover: private_orgs.Names) -> list[dict]:
     """Only files whose text could be read and names no undercover charity."""
-    return [f for f in files if f["text"] and not any(n in f["text"].lower() for n in private_names)]
+    return [f for f in files if f["text"] and not undercover.mentioned_in(f["name"], f["text"])]
 
 
 def send(channel: str, text: str, thread_ts: str = "", workspace: str | None = None) -> str:
@@ -421,7 +430,7 @@ def post_roundup(channel: str, header: str, sections: list[tuple[str, str]], fil
             mel.slack_upload(channel, [(f["name"], f["data"]) for f in files], thread_ts=parent,
                              comment=files_comment(name, files))
         except mel.SlackCallError as e:
-            problems.append(f"{name} in {channel}: {e}")
+            problems.append(f"files for {hidden(name)} in {channel}: {e}")
     return problems
 
 
@@ -434,6 +443,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(sys.stderr)])
     mel.load_env_file(mel.ENV_PATH)
+    private = private_orgs.load()
 
     workspace = os.environ.get("SLACK_WORKSPACE", "ceincubationprogram")
     base_id = os.environ.get("AIRTABLE_BASE_ID", "app6tmBJhcfCS7FLs")
@@ -461,8 +471,15 @@ def main() -> int:
         log.info("No newsletters this week; nothing to post.")
         return 0
 
-    charities_by_id, private_ids = charity_privacy(airtable_token, base_id, charities_table)
-    private_names = [charities_by_id[i].lower() for i in private_ids if i in charities_by_id]
+    charities_by_id, promoted_ids, undercover = charity_affiliations(airtable_token, base_id, charities_table)
+    # Intake no longer imports anything that mentions a private organisation; this catches rows
+    # that were already there, or that someone added by hand.
+    rows = [r for r in rows if not private.mentioned_in(
+        r.get("Subject"), r.get("From"), r.get("Raw email"), r.get("What's covered"), r.get("Email link"),
+        *(charities_by_id.get(i) for i in linked_ids(r)))]
+    if not rows:
+        log.info("No newsletters this week; nothing to post.")
+        return 0
     groups = group_by_org(rows, charities_by_id)
     bullets = org_bullets(groups, anthropic_key, model)
     bull_by_norm = {_norm(k): v for k, v in bullets.items()}
@@ -475,33 +492,33 @@ def main() -> int:
 
     def staff_files(name: str) -> list[dict]:
         if name not in cache:
-            cache[name] = org_files(name, groups[name], intake_channel, file_problems)
+            cache[name] = org_files(name, groups[name], intake_channel, file_problems, private)
         return cache[name]
 
     def community_files(name: str) -> list[dict]:
-        return community_safe(staff_files(name), private_names)
+        return community_safe(staff_files(name), undercover)
 
     staff, community, kept_out = [], [], []
     for name, g in sorted(groups.items(), key=lambda kv: kv[1]["date"], reverse=True):
         bl = bull_by_norm.get(_norm(name)) or []
         raw_all = "\n\n".join((r.get("Raw email") or "") for r in g["rows"])
         if not bl and not mel.is_contentless(raw_all):
-            log.info("No updates of its own from %s; left out of the roundup.", name)
+            log.info("No updates of its own from %s; left out of the roundup.", hidden(name))
             continue
         others = other_links(g, g["public_link"])
         s = section(name, g, bl, g["public_link"] or g["airtable_link"], others,
                     attachment_note(staff_files(name)))
-        if not s:
+        if not s or private.mentioned_in(s):
             continue
         staff.append((name, s))
-        # #aim-community reaches people outside AIM: only charities matched to a MEL record
-        # and not undercover, linked only to public pages, and never naming an undercover one.
-        public = bool(g["ids"]) and not (g["ids"] & private_ids)
+        # #aim-community reaches people outside AIM: only charities AIM promotes, linked only to
+        # public pages, and never naming an undercover one.
+        public = bool(g["ids"]) and g["ids"] <= promoted_ids
         c = ""
         if public:
             c = section(name, g, bl, g["public_link"], others, attachment_note(community_files(name)))
             c = AIRTABLE_LINK.sub(r"\1", c)  # never an Airtable link here: members can't open it
-        if c and not any(n in c.lower() for n in private_names):
+        if c and not undercover.mentioned_in(c):
             community.append((name, c))
         else:
             kept_out.append(name)
@@ -518,19 +535,20 @@ def main() -> int:
     if community_channel and community:
         targets.append((community_channel, community, community_files))
     if community_channel and kept_out:
-        log.info("Kept out of #aim-community (undercover, not matched to a charity, or no "
-                 "public link for an HTML-only email): %s", ", ".join(kept_out))
+        log.info("Kept %s out of #aim-community (not AIM-promoted, not matched to a charity, or no "
+                 "public link for an HTML-only email).", hidden(", ".join(kept_out)))
 
     if args.dry_run:
         save = os.environ.get("MEL_DIGEST_SAVE_DIR")  # optional: keep the files to look at
         for ch, secs, files_for in targets:
-            log.info("[dry-run] would post to %s:\n%s\n\n[in its thread]\n%s", ch, header,
-                     "\n\n[next reply]\n".join(t for t, _ in replies(secs)))
+            log.info("[dry-run] would post to %s, with %d org(s) in its thread:\n%s\n\n[in its thread]\n%s", ch,
+                     len(secs), header, hidden("\n\n[next reply]\n".join(t for t, _ in replies(secs))))
             for name, _ in secs:
                 files = files_for(name)
                 if files:
-                    log.info("[dry-run] then attach in %s: %s | %s", ch, files_comment(name, files),
-                             ", ".join(f"{f['name']} ({len(f['data']) // 1024} KB)" for f in files))
+                    log.info("[dry-run] then attach %d file(s) in %s: %s", len(files), ch, hidden(
+                        files_comment(name, files) + " | "
+                        + ", ".join(f"{f['name']} ({len(f['data']) // 1024} KB)" for f in files)))
                 for f in files:
                     if save:
                         Path(save, f["name"]).write_bytes(f["data"])

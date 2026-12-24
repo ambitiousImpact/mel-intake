@@ -6,6 +6,8 @@ Reads the #mel-intake channel, finds every Slack thread permalink posted there,
 fetches each full thread via the Slack Web API (using a user OAuth token, so it sees
 every thread the installing user can see), summarises it for MEL with Claude Sonnet 4.6,
 and upserts one row per thread into the Airtable MEL Notes table (deduped on "Thread Key").
+A thread that mentions an organisation AIM keeps private (private_orgs.py) is passed over
+before Claude reads it: no row and no reply.
 
 Run `python3 mel_intake.py --help` for usage. See README.md for setup.
 
@@ -27,6 +29,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import requests  # already used by the Slack skill
+
+import private_orgs
+from private_orgs import hidden
 
 # ---------------------------------------------------------------------------
 # Paths & configuration
@@ -215,10 +220,10 @@ def slack_upload(channel: str, files: list[tuple[str, bytes]], thread_ts: str = 
     for name, data in files:
         j = _slack_post("files.getUploadURLExternal", {"filename": name, "length": str(len(data))})
         if not j.get("ok"):
-            raise SlackCallError(f"files.getUploadURLExternal for {name!r} failed: {j.get('error')}")
+            raise SlackCallError(f"files.getUploadURLExternal failed: {j.get('error')}")
         r = requests.post(j["upload_url"], files={"file": (name, data)}, timeout=180)
         if r.status_code != 200:
-            raise SlackCallError(f"upload of {name!r} failed ({r.status_code})")
+            raise SlackCallError(f"file upload failed ({r.status_code})")
         shared.append({"id": j["file_id"], "title": name})
     data = {"files": json.dumps(shared), "channel_id": channel}
     if thread_ts:
@@ -381,6 +386,12 @@ def extract_pdf_files(messages: list[dict]) -> list[dict]:
     return out
 
 
+def _file_ref(url: str) -> str:
+    """A Slack file's id, for log lines: its URL can hold the file's name."""
+    m = re.search(r"\bF[A-Z0-9]{8,}\b", url or "")
+    return f"file {m.group(0)}" if m else "a file"
+
+
 def download_slack_file(url: str, max_bytes: int, allow_html: bool = False) -> bytes | None:
     """Download a private Slack file with the user token. Returns bytes, or None on failure.
 
@@ -392,17 +403,17 @@ def download_slack_file(url: str, max_bytes: int, allow_html: bool = False) -> b
     try:
         r = requests.get(url, headers=headers, timeout=90)
     except Exception as e:
-        log.warning("Slack file download error for %s: %s", url[:80], e)
+        log.warning("Slack file download error for %s: %s", _file_ref(url), type(e).__name__)
         return None
     if not r.ok:
-        log.warning("Slack file download HTTP %s for %s", r.status_code, url[:80])
+        log.warning("Slack file download HTTP %s for %s", r.status_code, _file_ref(url))
         return None
     if not allow_html and "html" in r.headers.get("Content-Type", "").lower():
-        log.warning("Slack file download returned an HTML page (auth failed?) for %s", url[:80])
+        log.warning("Slack file download returned an HTML page (auth failed?) for %s", _file_ref(url))
         return None
     data = r.content
     if len(data) > max_bytes:
-        log.warning("Slack file exceeds %d-byte cap (%d); skipping %s", max_bytes, len(data), url[:80])
+        log.warning("Slack file exceeds %d-byte cap (%d); skipping %s", max_bytes, len(data), _file_ref(url))
         return None
     return data
 
@@ -752,6 +763,7 @@ def main() -> int:
 
     setup_logging()
     load_env_file(ENV_PATH)
+    private = private_orgs.load()
 
     workspace = os.environ.get("SLACK_WORKSPACE", "ceincubationprogram")
     intake_channel = os.environ.get("MEL_INTAKE_CHANNEL", "C0B9WG6UY4W")
@@ -908,8 +920,14 @@ def main() -> int:
 
             channel_name = channel_names.get(channel, channel)
 
+            # The raw messages hold Slack user ids and file names; the transcript holds display names.
+            if private.mentioned_in(channel_name, transcript, *private_orgs.strings([msg, thread_msgs])):
+                if not private_orgs.on_github():
+                    log.info("Passed over a thread that mentions a private organisation.")
+                continue
+
             # Download any PDF attachments, extract their text (capped), feed into the summary.
-            pdf_docs = []
+            pdf_docs, pdf_private = [], False
             if read_pdfs:
                 budget = pdf_text_maxchars
                 for pf in extract_pdf_files(thread_msgs)[:max_pdfs]:
@@ -918,10 +936,19 @@ def main() -> int:
                     raw = download_slack_file(pf["url"], pdf_max_bytes)
                     if not raw:
                         continue
-                    txt = pdf_to_text(raw, budget)
+                    txt = pdf_to_text(raw, 500_000)
+                    if private.mentioned_in(txt):  # check all of it, not only the part that's kept
+                        pdf_private = True
+                        break
+                    if len(txt) > budget:
+                        txt = txt[:budget].rstrip() + "\n[...report text truncated...]"
                     if txt:
                         pdf_docs.append((pf["name"], txt))
                         budget -= len(txt)
+            if pdf_private:
+                if not private_orgs.on_github():
+                    log.info("Passed over a thread with a report that mentions a private organisation.")
+                continue
 
             try:
                 summary = summarise(transcript, channel_name, anthropic_key, model, pdf_docs)
@@ -960,13 +987,14 @@ def main() -> int:
                 if rec_id:
                     fields["Charity"] = [rec_id]
                 else:
-                    log.info("No confident charity match for %s (name=%r acr=%r); leaving blank.",
-                             thread_key, summary.get("charity_name"), summary.get("charity_acronym"))
+                    log.info("No confident charity match for %s (name=%s acr=%s); leaving blank.", thread_key,
+                             hidden(summary.get("charity_name")), hidden(summary.get("charity_acronym")))
 
             records.append(fields)
             stats["threads"] += 1
             if args.dry_run:
-                log.info("[dry-run] would upsert %s:\n%s", thread_key, json.dumps(fields, indent=2, ensure_ascii=False))
+                log.info("[dry-run] would upsert %s:\n%s", thread_key,
+                         hidden(json.dumps(fields, indent=2, ensure_ascii=False)))
 
         # Write this message's rows.
         wrote_ok = False

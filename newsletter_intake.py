@@ -15,6 +15,8 @@ particular (a question, a pitch) or an account email gets only a stub row with n
 the email, whose "What's covered" starts "Not a newsletter", and the digest leaves it out.
 Newsletters that already have a row with a summary are skipped, so each one is summarised
 once; clear a row's "What's covered" and the next run redoes it.
+An email that mentions an organisation AIM keeps private (private_orgs.py) is dropped before
+Claude reads it, with no row.
 
 Reuses the Slack Web API layer, Airtable helpers, and charity matching from mel_intake.py.
 No digest (that's a separate, later job). Run `python3 newsletter_intake.py --help`.
@@ -34,6 +36,8 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 import mel_intake as mel  # shared: slack(), fetch_charities(), match_charity(), upsert_records(), etc.
+import private_orgs
+from private_orgs import hidden
 
 log = logging.getLogger("newsletter_intake")
 
@@ -236,6 +240,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(sys.stderr)])
     mel.load_env_file(mel.ENV_PATH)
+    private = private_orgs.load()
 
     workspace = os.environ.get("SLACK_WORKSPACE", "ceincubationprogram")
     intake_channel = os.environ.get("MEL_INTAKE_CHANNEL", "C0B9WG6UY4W")
@@ -268,7 +273,12 @@ def main() -> int:
         return 1
 
     messages = [m for m in hist.get("messages", []) if float(m.get("ts", 0)) > since_ts]
-    posts = extract_email_posts(messages)
+    everything = extract_email_posts(messages)
+    posts = [p for p in everything if not private.mentioned_in(
+        p["subject"], p["sender_name"], p["sender_addr"], p["body"],
+        *(a["filename"] for a in p["attachments"]))]
+    if len(posts) < len(everything) and not private_orgs.on_github():
+        log.info("Dropped %d email(s) that mention a private organisation.", len(everything) - len(posts))
     log.info("Found %d newsletter email(s) in the last %d days.", len(posts), lookback_days)
 
     # Skip newsletters that already have a summary in Airtable. Until Nov 2026 every run
@@ -298,8 +308,10 @@ def main() -> int:
     records, errors, not_newsletters = [], 0, 0
     for p in posts:
         sender = f"{p['sender_name']} <{p['sender_addr']}>".strip()
+        ref = f"email {p['ts']} ({hidden(p['subject'])})"  # how the log refers to it
         body = p["body"]
         browser_link = p["browser_link"]
+        drop = False
 
         # Download the full HTML (Slack keeps it at url_private_download) when we need it: to
         # recover content from a plain-text stub, or to find the "view in browser" link that
@@ -308,16 +320,17 @@ def main() -> int:
             html_bytes = mel.download_slack_file(p["dl_url"], max_bytes=3_000_000, allow_html=True)
             if html_bytes:
                 raw_html = html_bytes.decode("utf-8", "replace")
+                drop = private.mentioned_in(raw_html)
                 if mel.is_contentless(body):
                     text = mel.html_to_text(raw_html)
                     if len(text) > len(body):  # only if we actually recovered more content
-                        log.info("Recovered %d chars of HTML content for %r (stub was %d).",
-                                 len(text), p["subject"], len(body))
+                        log.info("Recovered %d chars of HTML content for %s (stub was %d).",
+                                 len(text), ref, len(body))
                         body = text
                 if not browser_link:
                     browser_link = browser_link_from_html(raw_html) or mailchimp_archive_link(raw_html)
                     if browser_link:
-                        log.info("Captured 'view in browser' link from HTML for %r.", p["subject"])
+                        log.info("Captured 'view in browser' link from HTML for %s.", ref)
 
         # A report sent as an attachment is the real update (FEM's email is a short cover note
         # for its quarterly report): add its text so the summary and the roundup cover it.
@@ -325,17 +338,27 @@ def main() -> int:
             if not a["filename"].lower().endswith(".pdf"):
                 continue
             data = mel.download_slack_file(a["url"], max_bytes=50_000_000)
-            text = mel.pdf_to_text(data, PDF_TEXT_MAX) if data else ""
+            text = mel.pdf_to_text(data, 500_000) if data else ""
+            if private.mentioned_in(text):  # check all of it, not only the part that's kept
+                drop = True
+            if len(text) > PDF_TEXT_MAX:
+                text = text[:PDF_TEXT_MAX].rstrip() + "\n[...report text truncated...]"
             if text:
                 body += f"\n\n--- Attached report: {a['filename']} ---\n{text}"
-                log.info("Read %d chars from the attached %r.", len(text), a["filename"])
+                log.info("Read %d chars from a PDF attached to %s.", len(text), ref)
             else:
-                log.warning("Couldn't read the attached %r for %r.", a["filename"], p["subject"])
+                log.warning("Couldn't read a PDF attached to %s.", ref)
+
+        # Check again now that the full email and its attachments are in.
+        if drop or private.mentioned_in(body, browser_link):
+            if not private_orgs.on_github():
+                log.info("Dropped 1 email that mentions a private organisation.")
+            continue
 
         try:
             s = summarise_newsletter(p["subject"], sender, body, anthropic_key, model)
         except Exception as e:
-            log.error("Summarisation failed for %r (%s); skipping this run.", p["subject"], e)
+            log.error("Summarisation failed for %s (%s); skipping this run.", ref, e)
             errors += 1
             continue
 
@@ -345,7 +368,7 @@ def main() -> int:
             # or a sign-up confirmation can land here. Keep only a stub row: no copy of the
             # email, so it never reaches the roundup, and the row stops it being checked again.
             reason = s["not_newsletter_reason"] or "not sent to a mailing list"
-            log.info("Not a newsletter, so not imported: %r from %s (%s).", p["subject"], sender, reason)
+            log.info("Not a newsletter, so not imported: %s from %s (%s).", ref, hidden(sender), hidden(reason))
             not_newsletters += 1
             records.append({
                 "Subject": p["subject"],
@@ -371,12 +394,12 @@ def main() -> int:
         if rec_id:
             fields["Organization"] = [rec_id]
         else:
-            log.info("No confident charity match for %r (org=%r); Organization left blank.",
-                     p["subject"], s.get("organization_name"))
+            log.info("No confident charity match for %s (org=%s); Organization left blank.",
+                     ref, hidden(s.get("organization_name")))
         records.append(fields)
         if args.dry_run:
             log.info("[dry-run] would upsert newsletter:\n%s",
-                     json.dumps(fields, indent=2, ensure_ascii=False))
+                     hidden(json.dumps(fields, indent=2, ensure_ascii=False)))
 
     if records and not args.dry_run:
         try:
