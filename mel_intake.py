@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -647,41 +648,49 @@ def fetch_charities(token: str, base_id: str, charities_table: str) -> list[dict
 
 
 def _norm(s: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", (s or "").lower())).strip()
+    """Lower case, no accents or punctuation, "&" read as "and"."""
+    s = unicodedata.normalize("NFKD", (s or "").replace("&", " and "))
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+_ACRONYM_RE = re.compile(r"\s*\(([^)]+)\)\s*$")
+# Words a charity may add to its name or leave off ("Example" / "Example Health").
+_OPTIONAL_WORDS = {"the", "health", "global", "international"}
+
+
+def _name_and_acronym(s: str) -> tuple[str, str]:
+    """"Full Name (ACR)" -> (normalised full name, normalised acronym or "")."""
+    m = _ACRONYM_RE.search(s or "")
+    return (_norm(s[: m.start()]), _norm(m.group(1))) if m else (_norm(s), "")
+
+
+def _core(name: str) -> str:
+    """A normalised name without its optional words, or "" if nothing else is left."""
+    return " ".join(w for w in name.split() if w not in _OPTIONAL_WORDS)
 
 
 def match_charity(name: str | None, acronym: str | None, charities: list[dict]) -> str | None:
     """
     Confidently match a charity name/acronym to a Charities record id.
 
-    Charities are named "Full name (Acronym)". We match on exact acronym, then exact
-    full-name. If zero or multiple records match, we link nothing (a wrong link is
-    worse than no link).
+    Charities are named "Full name (Acronym)", and `name` may come in the same form. Tries, in
+    order: the acronym, the full name, `name` as an acronym, an acronym in brackets at the end
+    of `name`, then the full name ignoring words like "Health" that charities add or leave off.
+    A step counts only if exactly one record matches; if none does, we link nothing (a wrong
+    link is worse than no link).
     """
-    if not charities:
-        return None
-    parsed = []
-    for c in charities:
-        full = c["name"]
-        acr = None
-        pm = re.search(r"\(([^)]+)\)\s*$", full)
-        if pm:
-            acr = pm.group(1)
-            full = full[: pm.start()].strip()
-        parsed.append({"id": c["id"], "full_norm": _norm(full), "acr_norm": _norm(acr) if acr else None})
-
-    if acronym:
-        a = _norm(acronym)
-        hits = [p["id"] for p in parsed if p["acr_norm"] and p["acr_norm"] == a]
-        if len(hits) == 1:
-            return hits[0]
-    if name:
-        n = _norm(name)
-        hits = [p["id"] for p in parsed if p["full_norm"] == n]
-        if len(hits) == 1:
-            return hits[0]
-        # Also allow the model's name to match a record's acronym exactly.
-        hits = [p["id"] for p in parsed if p["acr_norm"] and p["acr_norm"] == n]
+    records = [(c["id"], *_name_and_acronym(c["name"])) for c in charities or []]
+    full, bracketed = _name_and_acronym(name or "")
+    given = _norm(acronym or "")
+    for value, key in (
+        (given, lambda n, a: a),
+        (full, lambda n, a: n),
+        (full, lambda n, a: a),
+        (bracketed, lambda n, a: a),
+        (_core(full), lambda n, a: _core(n)),
+    ):
+        hits = [rid for rid, n, a in records if value and key(n, a) == value]
         if len(hits) == 1:
             return hits[0]
     return None

@@ -27,7 +27,7 @@ API**.
 |---|---|---|---|---|
 | **Thread intake** | `mel_intake.py` | Captures charity-performance **Slack threads** people flag | Daily | 1 row per thread → **MEL Notes** table |
 | **Newsletter intake** | `newsletter_intake.py` | Imports charity **newsletters** forwarded into #mel-intake | Daily | 1 row per newsletter → **Newsletter Intake** table |
-| **Weekly digest** | `newsletter_digest.py` | Summarises the week's newsletters, grouped by org | Mondays | One-line message + thread → **#aim-staff** and **#aim-community** (no undercover orgs) |
+| **Weekly digest** | `newsletter_digest.py` | Summarises the newsletters that came in since the last roundup, grouped by org | Mondays | One-line message + thread → **#aim-staff** and **#aim-community** (no undercover orgs) |
 | **Coverage check** | `charity_newsletter_check.py` | Flags active charities we've had **no** newsletter from | Quarterly | DM → **Morgan Fairless** |
 
 All four share one input channel (**#mel-intake**) and one Airtable base, and use the same
@@ -78,6 +78,7 @@ newsletter_digest.py              # weekly digest -> #aim-staff, #aim-community
 charity_newsletter_check.py       # quarterly coverage check -> DM Morgan
 private_orgs.py                   # the private organisations check
 test_private_orgs.py              # its tests: python3 -m unittest
+test_newsletters.py               # tests of charity matching and what a roundup covers
 requirements.txt                  # requests, anthropic, pypdf
 .env.example                      # secret/config template (for local runs)
 com.aidanalexander.melintake.plist# optional macOS launchd job for the thread bot (legacy)
@@ -163,7 +164,8 @@ so colleagues can share ownership. It moved there from Aidan's own account on 20
    - **Newsletter intake** — `newsletter-intake.yml`, 08:00 daily. Stateless: it skips any
      newsletter that already has a summary in Airtable, so each one is summarised once, and
      the 14-day lookback is how long a failed one keeps being retried.
-   - **Weekly digest** — `newsletter-digest.yml`, Mondays 08:00.
+   - **Weekly digest** — `newsletter-digest.yml`, Mondays 08:00. It runs the newsletter
+     intake first, because GitHub starts jobs late and in any order.
    - **Coverage check** — `charity-newsletter-check.yml`, 09:00 on the 1st of
      Mar/Jun/Sep/Dec.
 
@@ -175,7 +177,8 @@ hide behind green runs. Before this was added, the Anthropic account ran out of 
 early Oct 2026 and every run stayed green for five weeks while importing nothing.
 
 Caveat: GitHub's scheduled runs are best-effort and can be delayed/rarely skipped under
-load — fine here, since the watermark / dedup catch anything missed on the next run.
+load — fine here, since the watermark / dedup catch anything missed on the next run, and
+each roundup covers everything since the last one, however late it runs.
 
 ### Optional: run the thread bot locally via launchd (legacy)
 
@@ -196,7 +199,7 @@ but writes nothing / posts nothing) and prints what it *would* do:
 ```bash
 python3 mel_intake.py --dry-run                 # thread intake  (--since-days N, --limit N, --force)
 python3 newsletter_intake.py --dry-run          # newsletter intake  (--since-days N)
-python3 newsletter_digest.py --dry-run          # weekly digest  (--since-days N)
+python3 newsletter_digest.py --dry-run          # weekly digest  (--since-days N: everything imported in the last N days)
 python3 charity_newsletter_check.py --dry-run   # coverage check  (--since-days N)
 ```
 
@@ -235,8 +238,10 @@ message or an issue here.**
 
 ## Behaviour notes
 
-- **Charity linking** only fills the `Charity`/`Organization` link on a confident exact
-  name/acronym match — a wrong link is worse than none. (`MEL_LINK_CHARITIES=false` to disable
+- **Charity linking** only fills the `Charity`/`Organization` link on a confident
+  name/acronym match — a wrong link is worse than none. Capitals, accents, punctuation, an
+  acronym in brackets, and "The", "Health", "Global" or "International" don't have to agree.
+  A newsletter that isn't linked stays out of #aim-community. (`MEL_LINK_CHARITIES=false` to disable
   on the thread bot.)
 - **Attached PDFs are read** on the thread bot: text is extracted with `pypdf` (per-page, so
   a bad page doesn't sink the whole file), capped (~12k chars), and fed into the summary.
@@ -264,6 +269,12 @@ message or an issue here.**
   downloads the full HTML (Slack keeps it, fetched with the same user token) and converts it
   to text, so the real content still reaches the summary and digest. If recovery ever fails,
   the digest falls back to listing the org with a link to open the email.
+- **What a roundup covers:** every newsletter imported since the last roundup in that channel,
+  except any already linked or attached in that roundup's thread (so a catch-up posted there
+  isn't repeated). The script finds the last roundup by its title in Slack, so keep the words
+  "Charity newsletter roundup for" if you edit one. With none in the last 35 days, it covers
+  the last 7 (`MEL_DIGEST_LOOKBACK_DAYS`). Until Dec 2026 it covered newsletters *dated* in the
+  last 7 days, and lost some whenever a job ran late.
 - **The digest** groups by organisation, links each org to its "view in browser" email, and
   is scoped to each org's **own** news — a recommender/regranter's grantee wins are excluded.
   Messages are prefixed with 🤖 so staff know they're automated. Each channel gets a one-line

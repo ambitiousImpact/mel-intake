@@ -6,15 +6,16 @@ on:
   workflow_dispatch:           # manual "Run workflow" button
     inputs:
       dry_run:
-        description: "Build the roundup and its PDFs but post nothing (check the log)."
+        description: "Import new newsletters and build the roundup, but post nothing (check the log)."
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+# Shared with newsletter-intake.yml, so two imports never run at once.
 concurrency:
-  group: newsletter-digest
+  group: newsletters
   cancel-in-progress: false
 
 jobs:
@@ -33,5 +34,12 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      # GitHub starts scheduled jobs hours late and in any order, so import here first: on
+      # 21 Dec 2026 the roundup ran 12 minutes before the day's import and missed 5 newsletters.
+      - name: Import new newsletters first
+        id: intake
+        run: python newsletter_intake.py
+      # If one newsletter couldn't be imported, still post the rest. The run stays red.
       - name: Post weekly newsletter digest
+        if: success() || steps.intake.outcome == 'failure'
         run: python newsletter_digest.py ${{ inputs.dry_run && '--dry-run' || '' }}

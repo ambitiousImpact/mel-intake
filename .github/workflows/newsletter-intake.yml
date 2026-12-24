@@ -13,8 +13,9 @@ on:
 permissions:
   contents: read               # no state to commit (dedupes via Airtable upsert)
 
+# Shared with newsletter-digest.yml, which runs this import too, so two never run at once.
 concurrency:
-  group: newsletter-intake
+  group: newsletters
   cancel-in-progress: false
 
 jobs:

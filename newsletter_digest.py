@@ -2,8 +2,8 @@
 """
 Weekly newsletter digest -> #aim-staff and #aim-community.
 
-Reads the past week's rows from the Airtable "Newsletter Intake" table, groups them BY
-ORGANISATION, and has Claude Sonnet 4.6 write a few concise bullets of noteworthy updates per
+Reads the rows added to the Airtable "Newsletter Intake" table since the last roundup, groups
+them BY ORGANISATION, and has Claude Sonnet 4.6 write a few concise bullets of noteworthy updates per
 org (hiring, progress, new evidence/evaluations, funding, and anything else notable). Each
 channel gets a one-line "Charity newsletter roundup" message with the org sections in its
 thread, each org headed by a link to its "view in browser" page so people can read it.
@@ -13,6 +13,11 @@ version. #aim-community is shared beyond AIM, so it only gets charities whose "A
 in MEL is "AIM-promoted", links only to public pages, and drops any section that names an
 undercover ("AIM-black") charity. Neither channel gets anything that mentions an organisation
 AIM keeps private (private_orgs.py).
+
+"Since the last roundup" is worked out per channel from Slack: the time of the last roundup
+there, skipping any newsletter already in its thread (a catch-up someone approved, say). Until
+Dec 2026 it was "dated in the last 7 days", which lost newsletters when GitHub started the job
+late or before that day's import. The workflow now runs newsletter_intake.py first.
 
 Every email is either linked or attached (Aidan, Nov 2026): one with a web version is
 linked; one without is attached to the thread as a PDF of the full email (rendered with
@@ -45,6 +50,9 @@ log = logging.getLogger("newsletter_digest")
 
 RAW_PER_ORG = 6000     # chars of raw email per org fed to the model
 TOTAL_CAP = 32000      # total chars across orgs (keeps under the token limit)
+ROUNDUP_TITLE = "Charity newsletter roundup for"  # also how the last roundup is found in Slack
+ROUNDUP_SEARCH_DAYS = 35  # how far back to look for it
+MAX_AGE_DAYS = 30      # a row added now for an email older than this isn't news
 SLACK_REPLY_MAX = 3800  # Slack shows up to ~4,000 characters a message, so long threads split
 REPORT_EXTS = (".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls")  # attachments passed on
 
@@ -71,9 +79,49 @@ DIGEST_SYSTEM = (
 )
 
 
-def fetch_recent(token: str, base_id: str, table: str, days: int) -> list[dict]:
-    """Fetch Newsletter Intake rows whose Date is within the last `days` days."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+def last_roundup(channel: str) -> dict | None:
+    """The last roundup posted in a channel: {"at": when, "text": its thread's text, "files":
+    the files in its thread}, or None if there hasn't been one lately.
+
+    Only what the Mel intake app posted counts, not what people replied.
+    """
+    oldest = (datetime.now(timezone.utc) - timedelta(days=ROUNDUP_SEARCH_DAYS)).timestamp()
+    j = mel._slack_paginate("conversations.history", {"channel": channel, "oldest": f"{oldest:.6f}",
+                                                      "limit": "200"}, "messages")
+    if not j.get("ok"):
+        raise mel.SlackCallError(f"couldn't read {channel} to find the last roundup: {j.get('error')}")
+    posts = [m for m in j["messages"] if m.get("app_id") and ROUNDUP_TITLE in (m.get("text") or "")]
+    if not posts:
+        return None
+    post = max(posts, key=lambda m: float(m["ts"]))
+    j = mel.slack("replies", channel, post["ts"])
+    if not j.get("ok"):
+        raise mel.SlackCallError(f"couldn't read the last roundup's thread in {channel}: {j.get('error')}")
+    ours = [m for m in j["messages"] if m.get("user") == post.get("user")]
+    return {"at": datetime.fromtimestamp(float(post["ts"]), timezone.utc),
+            "text": unescape("\n".join(m.get("text") or "" for m in ours if m.get("app_id") == post["app_id"])),
+            "files": {_file_key(f.get("name") or "") for m in ours for f in m.get("files") or []}}
+
+
+def _file_key(name: str) -> str:
+    """Slack can change punctuation in a file's name, so compare letters and digits only."""
+    return re.sub(r"[\W_]+", "", name).lower()
+
+
+def is_new(row: dict, since: datetime, last: dict | None, charities_by_id: dict) -> bool:
+    """Whether a row was added after `since` and isn't already in the last roundup's thread."""
+    if row["_created"] <= since or row["Date"] < (since - timedelta(days=MAX_AGE_DAYS)).date().isoformat():
+        return False
+    if not last:
+        return True
+    link = mel.clean_public_link(row.get("Email link") or "")
+    if link:
+        return f"<{link}|" not in last["text"]
+    return _file_key(file_name(org_label(row, charities_by_id), row.get("Subject") or "email")) not in last["files"]
+
+
+def fetch_newsletters(token: str, base_id: str, table: str, since: datetime) -> list[dict]:
+    """Fetch the Newsletter Intake rows added after `since`."""
     out, offset = [], None
     url = f"{mel.AIRTABLE_API}/{base_id}/{table}"
     while True:
@@ -90,7 +138,9 @@ def fetch_recent(token: str, base_id: str, table: str, days: int) -> list[dict]:
             # Stub rows newsletter intake keeps for emails that aren't newsletters.
             if (f.get("What's covered") or "").startswith(mel.NOT_NEWSLETTER_PREFIX):
                 continue
-            if f.get("Date") and f["Date"] >= cutoff:
+            f["_id"] = rec["id"]
+            f["_created"] = datetime.fromisoformat(rec["createdTime"].replace("Z", "+00:00"))
+            if f.get("Date") and f["_created"] > since:
                 # Fallback link target when the email has no public "view in browser" URL:
                 # the Airtable row itself (holds the recovered full copy + "What's covered").
                 f["_airtable_url"] = f"https://airtable.com/{base_id}/{table}/{rec['id']}"
@@ -437,7 +487,8 @@ def post_roundup(channel: str, header: str, sections: list[tuple[str, str]], fil
 def main() -> int:
     ap = argparse.ArgumentParser(description="Weekly newsletter digest (by org) -> #aim-staff.")
     ap.add_argument("--dry-run", action="store_true", help="Build and print the digest, but don't post.")
-    ap.add_argument("--since-days", type=int, default=None, help="Lookback window in days (default MEL_DIGEST_LOOKBACK_DAYS or 7).")
+    ap.add_argument("--since-days", type=int, default=None,
+                    help="Cover everything imported in the last N days, instead of since the last roundup.")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -453,7 +504,8 @@ def main() -> int:
     # #aim-community: shared with ~530 people beyond AIM. Set to "" to stop posting there.
     community_channel = os.environ.get("MEL_COMMUNITY_CHANNEL", "C01CB2X08Q5")
     model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
-    days = args.since_days if args.since_days is not None else int(os.environ.get("MEL_DIGEST_LOOKBACK_DAYS", "7"))
+    # How far back to go in a channel with no earlier roundup.
+    first_days = int(os.environ.get("MEL_DIGEST_LOOKBACK_DAYS", "7"))
 
     mel.require_env("SLACK_USER_TOKEN")
     anthropic_key = mel.require_env("ANTHROPIC_API_KEY")
@@ -465,24 +517,33 @@ def main() -> int:
         log.error("ALERT: Slack auth failed (%s). Check/refresh SLACK_USER_TOKEN.", e)
         return 1
 
-    rows = fetch_recent(airtable_token, base_id, table_id, days)
-    log.info("%d newsletter(s) in the last %d days.", len(rows), days)
-    if not rows:
-        log.info("No newsletters this week; nothing to post.")
-        return 0
+    now = datetime.now(timezone.utc)
+    channels = [channel] + ([community_channel] if community_channel else [])
+    last, since = {}, {}
+    try:
+        for ch in channels:
+            last[ch] = last_roundup(ch) if args.since_days is None else None
+            days = first_days if args.since_days is None else args.since_days
+            since[ch] = last[ch]["at"] if last[ch] else now - timedelta(days=days)
+    except (mel.SlackAuthError, mel.SlackCallError) as e:
+        log.error("ALERT: %s", e)
+        return 1
 
+    rows = fetch_newsletters(airtable_token, base_id, table_id, min(since.values()))
     charities_by_id, promoted_ids, undercover = charity_affiliations(airtable_token, base_id, charities_table)
     # Intake no longer imports anything that mentions a private organisation; this catches rows
     # that were already there, or that someone added by hand.
     rows = [r for r in rows if not private.mentioned_in(
         r.get("Subject"), r.get("From"), r.get("Raw email"), r.get("What's covered"), r.get("Email link"),
         *(charities_by_id.get(i) for i in linked_ids(r)))]
-    if not rows:
-        log.info("No newsletters this week; nothing to post.")
+    # The channels usually cover the same newsletters, but not after a catch-up in one of them.
+    channel_rows = {ch: [r for r in rows if is_new(r, since[ch], last[ch], charities_by_id)] for ch in channels}
+    for ch in channels:
+        log.info("%d newsletter(s) for %s, added since %s.", len(channel_rows[ch]), ch,
+                 since[ch].strftime("%-d %b %H:%M UTC"))
+    if not any(channel_rows.values()):
+        log.info("No new newsletters; nothing to post.")
         return 0
-    groups = group_by_org(rows, charities_by_id)
-    bullets = org_bullets(groups, anthropic_key, model)
-    bull_by_norm = {_norm(k): v for k, v in bullets.items()}
 
     # Files (PDFs of emails with no web version, attached reports) are built once per org and
     # shared by both channels; #aim-community only gets the ones whose text could be read and
@@ -490,57 +551,58 @@ def main() -> int:
     intake_channel = os.environ.get("MEL_INTAKE_CHANNEL", "C0B9WG6UY4W")
     file_problems, cache = [], {}
 
-    def staff_files(name: str) -> list[dict]:
-        if name not in cache:
-            cache[name] = org_files(name, groups[name], intake_channel, file_problems, private)
-        return cache[name]
+    def files_of(name: str, g: dict) -> list[dict]:
+        key = (name, *(r["_id"] for r in g["rows"]))
+        if key not in cache:
+            cache[key] = org_files(name, g, intake_channel, file_problems, private)
+        return cache[key]
 
-    def community_files(name: str) -> list[dict]:
-        return community_safe(staff_files(name), undercover)
+    def org_updates(ch_rows: list[dict]) -> list[tuple[str, dict, list]]:
+        """(org, its rows and links, bullets), newest first, for one channel's newsletters. The
+        same newsletters in the other channel reuse the same bullets."""
+        key = frozenset(r["_id"] for r in ch_rows)
+        if key not in cache:
+            groups = group_by_org(ch_rows, charities_by_id)
+            bullets = {_norm(k): v for k, v in org_bullets(groups, anthropic_key, model).items()} if groups else {}
+            cache[key] = [(name, g, bullets.get(_norm(name)) or []) for name, g
+                          in sorted(groups.items(), key=lambda kv: kv[1]["date"], reverse=True)]
+        return cache[key]
 
-    staff, community, kept_out = [], [], []
-    for name, g in sorted(groups.items(), key=lambda kv: kv[1]["date"], reverse=True):
-        bl = bull_by_norm.get(_norm(name)) or []
-        raw_all = "\n\n".join((r.get("Raw email") or "") for r in g["rows"])
-        if not bl and not mel.is_contentless(raw_all):
-            log.info("No updates of its own from %s; left out of the roundup.", hidden(name))
-            continue
-        others = other_links(g, g["public_link"])
-        s = section(name, g, bl, g["public_link"] or g["airtable_link"], others,
-                    attachment_note(staff_files(name)))
-        if not s or private.mentioned_in(s):
-            continue
-        staff.append((name, s))
-        # #aim-community reaches people outside AIM: only charities AIM promotes, linked only to
-        # public pages, and never naming an undercover one.
-        public = bool(g["ids"]) and g["ids"] <= promoted_ids
-        c = ""
-        if public:
-            c = section(name, g, bl, g["public_link"], others, attachment_note(community_files(name)))
-            c = AIRTABLE_LINK.sub(r"\1", c)  # never an Airtable link here: members can't open it
-        if c and not undercover.mentioned_in(c):
-            community.append((name, c))
+    targets, kept_out = [], []
+    for ch in channels:
+        public, secs, files = ch == community_channel, [], {}
+        for name, g, bl in org_updates(channel_rows[ch]):
+            raw_all = "\n\n".join((r.get("Raw email") or "") for r in g["rows"])
+            if not bl and not mel.is_contentless(raw_all):
+                log.info("No updates of its own from %s; left out of the roundup.", hidden(name))
+                continue
+            # #aim-community reaches people outside AIM: only charities AIM promotes, linked only
+            # to public pages, and never naming an undercover one.
+            if public and not (g["ids"] and g["ids"] <= promoted_ids):
+                kept_out.append(name)
+                continue
+            files[name] = community_safe(files_of(name, g), undercover) if public else files_of(name, g)
+            s = section(name, g, bl, g["public_link"] or ("" if public else g["airtable_link"]),
+                        other_links(g, g["public_link"]), attachment_note(files[name]))
+            if public:
+                s = AIRTABLE_LINK.sub(r"\1", s)  # never an Airtable link here: members can't open it
+                if not s or undercover.mentioned_in(s):
+                    kept_out.append(name)
+                    continue
+            if s and not private.mentioned_in(s):
+                secs.append((name, s))
+        header = f"🤖 *{ROUNDUP_TITLE} {since[ch].strftime('%-d %b')}–{now.strftime('%-d %b')}*"
+        if secs:
+            targets.append((ch, header, secs, lambda name, files=files: files[name]))
         else:
-            kept_out.append(name)
-
-    if not staff:
-        log.warning("Nothing notable to post.")
-        return 0
-
-    start = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%-d %b")
-    end = datetime.now(timezone.utc).strftime("%-d %b")
-    header = f"🤖 *Charity newsletter roundup for {start}–{end}*"
-
-    targets = [(channel, staff, staff_files)]
-    if community_channel and community:
-        targets.append((community_channel, community, community_files))
-    if community_channel and kept_out:
+            log.info("Nothing to post in %s.", ch)
+    if kept_out:
         log.info("Kept %s out of #aim-community (not AIM-promoted, not matched to a charity, or no "
                  "public link for an HTML-only email).", hidden(", ".join(kept_out)))
 
     if args.dry_run:
         save = os.environ.get("MEL_DIGEST_SAVE_DIR")  # optional: keep the files to look at
-        for ch, secs, files_for in targets:
+        for ch, header, secs, files_for in targets:
             log.info("[dry-run] would post to %s, with %d org(s) in its thread:\n%s\n\n[in its thread]\n%s", ch,
                      len(secs), header, hidden("\n\n[next reply]\n".join(t for t, _ in replies(secs))))
             for name, _ in secs:
@@ -557,7 +619,7 @@ def main() -> int:
         return 1 if file_problems else 0
 
     failed = False
-    for ch, secs, files_for in targets:
+    for ch, header, secs, files_for in targets:
         try:
             file_problems += post_roundup(ch, header, secs, files_for, workspace)
             log.info("Posted the roundup to %s with %d org(s) in its thread.", ch, len(secs))
