@@ -48,8 +48,7 @@ from private_orgs import hidden
 
 log = logging.getLogger("newsletter_digest")
 
-RAW_PER_ORG = 6000     # chars of raw email per org fed to the model
-TOTAL_CAP = 32000      # total chars across orgs (keeps under the token limit)
+MAX_EMAIL_CHARS = 14000  # of each email's text, links removed (the longest so far is ~13,000)
 ROUNDUP_TITLE = "Charity newsletter roundup for"  # also how the last roundup is found in Slack
 ROUNDUP_SEARCH_DAYS = 35  # how far back to look for it
 MAX_AGE_DAYS = 30      # a row added now for an email older than this isn't news
@@ -57,25 +56,36 @@ SLACK_REPLY_MAX = 3800  # Slack shows up to ~4,000 characters a message, so long
 REPORT_EXTS = (".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls")  # attachments passed on
 
 DIGEST_SYSTEM = (
-    "You are compiling a weekly internal digest for Ambitious Impact (AIM) staff from "
-    "charity newsletters received this week, grouped by organisation. For EACH organisation "
-    "block below, write 2-5 short bullet points covering the noteworthy updates — e.g. new "
-    "hires/roles or departures; progress (geographic expansion, new partnerships, new "
-    "product/programme features, milestones); new evidence or evaluations; funding received; "
-    "and any other genuinely notable news. Keep bullets short and scannable, keep key "
-    "numbers, omit fluff/events/minor news, and do not invent anything.\n\n"
-    "CRITICAL — each section must be about THE ORGANISATION ITSELF only. Include its own "
-    "direct actions: hires/departures, strategy, products/programmes it runs, partnerships it "
-    "forms, research/evaluations IT publishes, funding IT receives, and content IT produces "
-    "(blog series, reports, tools, surveys). EXCLUDE the achievements, milestones, legislative "
-    "wins, launches, or results of the charities/grantees/partners it recommends, funds, or "
-    "regrants to — EVEN when the newsletter presents them as 'highlights', 'wins', or outcomes "
-    "of its support. Example to omit: a climate regranter reporting that a recommended charity "
-    "helped pass a law, or that a grantee launched a consortium — that is NOT an update about "
-    "the regranter. If, after excluding such third-party news, an organisation has nothing "
-    "notable about itself, return an empty array for it (its section is then dropped).\n\n"
-    "Return ONLY a JSON object mapping each organisation's exact name (the value after "
-    "'ORG:') to an array of bullet strings (plain text, no leading bullet character)."
+    "You are writing one organisation's section of a weekly digest that Ambitious Impact (AIM) "
+    "shares with its staff and community, from the newsletter(s) the organisation sent this week. "
+    "Write up to 5 short bullet points covering the noteworthy updates: e.g. new hires/roles or "
+    "departures; progress (geographic expansion, new partnerships, new product/programme "
+    "features, milestones); new evidence or evaluations; funding received; and any other "
+    "genuinely notable news. One bullet is enough if there is one piece of news; never pad. Keep "
+    "bullets short and scannable, keep key numbers, omit fluff/events/minor news, and do not "
+    "invent anything. If the email gives a month without a year, leave the year out.\n\n"
+    "The section must be about THE ORGANISATION ITSELF: hires/departures, strategy, "
+    "products/programmes it runs, partnerships it forms, research/evaluations IT publishes, "
+    "funding IT receives, and reports or tools IT produces.\n\n"
+    "Leave out marketing: anything written for the organisation's donors to get them to give or "
+    "move money, such as appeals, matched-giving offers, new ways to donate, donor stories, donor "
+    "surveys, how its staff donate, and advice on giving. A funding gap or funding received is "
+    "still news; the ask to donate isn't.\n\n"
+    "Take most care with organisations that evaluate, recommend, fund or regrant to other "
+    "charities, whose newsletters mix the two. For each item, ask whether it is worth knowing for "
+    "people who will never donate through the organisation:\n"
+    "- INCLUDE new evaluation work that is part of its own programme: a new evaluation or "
+    "research finding, a changed recommendation, or a visit to or review of a charity it "
+    "assesses. Give each piece of work ONE bullet saying what the organisation did and concluded, "
+    "without describing how the charity's programme works or its past results. For example: "
+    "'Visited X's programme in Kenya, which it has evaluated and estimates averts a death for "
+    "about $4,000.'\n"
+    "- EXCLUDE what shows off the charities it supports, even in content the organisation made "
+    "itself: their achievements, legislative wins, launches or results, and interviews, profiles "
+    "or blog series that showcase them. Example to omit: a climate regranter reporting that a "
+    "recommended charity helped pass a law, or that a grantee launched a consortium.\n\n"
+    "Return ONLY a JSON array of bullet strings (plain text, no leading bullet character), or an "
+    "empty array if nothing notable is left (the section is then dropped)."
 )
 
 
@@ -83,7 +93,8 @@ def last_roundup(channel: str) -> dict | None:
     """The last roundup posted in a channel: {"at": when, "text": its thread's text, "files":
     the files in its thread}, or None if there hasn't been one lately.
 
-    Only what the Mel intake app posted counts, not what people replied.
+    The thread counts whatever the roundup's own account posted, through the app or by hand
+    (Aidan rearranged a catch-up himself in Dec 2026), but not other people's replies.
     """
     oldest = (datetime.now(timezone.utc) - timedelta(days=ROUNDUP_SEARCH_DAYS)).timestamp()
     j = mel._slack_paginate("conversations.history", {"channel": channel, "oldest": f"{oldest:.6f}",
@@ -99,7 +110,7 @@ def last_roundup(channel: str) -> dict | None:
         raise mel.SlackCallError(f"couldn't read the last roundup's thread in {channel}: {j.get('error')}")
     ours = [m for m in j["messages"] if m.get("user") == post.get("user")]
     return {"at": datetime.fromtimestamp(float(post["ts"]), timezone.utc),
-            "text": unescape("\n".join(m.get("text") or "" for m in ours if m.get("app_id") == post["app_id"])),
+            "text": unescape("\n".join(m.get("text") or "" for m in ours)),
             "files": {_file_key(f.get("name") or "") for m in ours for f in m.get("files") or []}}
 
 
@@ -116,7 +127,7 @@ def is_new(row: dict, since: datetime, last: dict | None, charities_by_id: dict)
         return True
     link = mel.clean_public_link(row.get("Email link") or "")
     if link:
-        return f"<{link}|" not in last["text"]
+        return f"<{link}|" not in last["text"] and f"<{link}>" not in last["text"]
     return _file_key(file_name(org_label(row, charities_by_id), row.get("Subject") or "email")) not in last["files"]
 
 
@@ -218,35 +229,45 @@ def group_by_org(rows: list[dict], charities_by_id: dict) -> dict:
     return groups
 
 
-def org_bullets(groups: dict, api_key: str, model: str) -> dict:
-    """Ask Claude for {org_name: [bullets]} across all orgs in one call.
+def org_bullets(name: str, g: dict, api_key: str, model: str) -> list[str]:
+    """One org's bullets. Each org gets its own Claude call, so that its emails are read in full.
 
-    Every org gets an equal share of TOTAL_CAP (at most RAW_PER_ORG), so none is left out.
-    Until Nov 2026 orgs past the cap were silently dropped: a five-week test lost 3 of 10.
+    Until Dec 2026 one call covered every org and each got an equal share of 32,000 characters,
+    so in a roundup of eight only the first ~3,900 characters of each email were read.
     """
+    if not any(email_text(r).strip() for r in g["rows"]):
+        return []
     import anthropic
     client = anthropic.Anthropic(api_key=api_key, max_retries=6)
-    per_org = min(RAW_PER_ORG, TOTAL_CAP // max(1, len(groups)) - 100)
-    blocks = []
-    for name, g in groups.items():
-        raw = "\n\n".join((r.get("Raw email") or "") for r in g["rows"])[:per_org]
-        blocks.append(f"ORG: {name}\n{raw}")
-    user_msg = "\n\n=====\n\n".join(blocks) + "\n\nReturn the JSON now."
-    resp = client.messages.create(model=model, max_tokens=4000, system=DIGEST_SYSTEM,
-                                  messages=[{"role": "user", "content": user_msg}])
-    text = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-        text = re.sub(r"\n?```$", "", text).strip()
+    emails = "\n\n=====\n\n".join(
+        f"Subject: {r.get('Subject') or ''}\nDate: {r.get('Date') or ''}\n\n{email_text(r)}" for r in g["rows"])
+    message = f"Organisation: {name}\n\n{emails}\n\nReturn the JSON array now."
+
+    def ask() -> list[str]:
+        resp = client.messages.create(model=model, max_tokens=1500, system=DIGEST_SYSTEM,
+                                      messages=[{"role": "user", "content": message}])
+        return parse_bullets("".join(b.text for b in resp.content if b.type == "text"))
+
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        return json.loads(m.group(0)) if m else {}
+        return ask()
+    except ValueError:  # a garbled reply
+        if mel.is_contentless("\n\n".join(r.get("Raw email") or "" for r in g["rows"])):
+            return []  # an HTML-only stub with nothing to list: section() links to the email instead
+        return ask()  # once more; a second garbled reply stops the run
 
 
-def _norm(s: str) -> str:
-    return re.sub(r"\s+", " ", (s or "").lower()).strip()
+def email_text(row: dict) -> str:
+    """An email's text without its links, which can take up over half of it."""
+    return re.sub(r"<?https?://\S+", "", row.get("Raw email") or "")[:MAX_EMAIL_CHARS]
+
+
+def parse_bullets(text: str) -> list[str]:
+    """The bullets in Claude's reply. Raises ValueError if there's no list in it, so a garbled
+    reply never quietly drops the organisation."""
+    m = re.search(r"\[.*\]", text, re.DOTALL)
+    if not m:
+        raise ValueError(f"no list of bullets in the reply ({len(text)} characters)")
+    return [b.strip() for b in json.loads(m.group(0)) if isinstance(b, str) and b.strip()]
 
 
 def link_text(s: str) -> str:
@@ -558,15 +579,16 @@ def main() -> int:
         return cache[key]
 
     def org_updates(ch_rows: list[dict]) -> list[tuple[str, dict, list]]:
-        """(org, its rows and links, bullets), newest first, for one channel's newsletters. The
-        same newsletters in the other channel reuse the same bullets."""
-        key = frozenset(r["_id"] for r in ch_rows)
-        if key not in cache:
-            groups = group_by_org(ch_rows, charities_by_id)
-            bullets = {_norm(k): v for k, v in org_bullets(groups, anthropic_key, model).items()} if groups else {}
-            cache[key] = [(name, g, bullets.get(_norm(name)) or []) for name, g
-                          in sorted(groups.items(), key=lambda kv: kv[1]["date"], reverse=True)]
-        return cache[key]
+        """(org, its rows and links, bullets), newest first, for one channel's newsletters. Both
+        channels get the same bullets for the same emails."""
+        out = []
+        for name, g in sorted(group_by_org(ch_rows, charities_by_id).items(),
+                              key=lambda kv: kv[1]["date"], reverse=True):
+            key = ("bullets", name, *(r["_id"] for r in g["rows"]))
+            if key not in cache:
+                cache[key] = org_bullets(name, g, anthropic_key, model)
+            out.append((name, g, cache[key]))
+        return out
 
     targets, kept_out = [], []
     for ch in channels:

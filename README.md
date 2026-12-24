@@ -270,13 +270,18 @@ message or an issue here.**
   to text, so the real content still reaches the summary and digest. If recovery ever fails,
   the digest falls back to listing the org with a link to open the email.
 - **What a roundup covers:** every newsletter imported since the last roundup in that channel,
-  except any already linked or attached in that roundup's thread (so a catch-up posted there
-  isn't repeated). The script finds the last roundup by its title in Slack, so keep the words
+  except any already linked or attached in that roundup's thread (so a catch-up posted there,
+  by the app or by hand from the same Slack account, isn't repeated). The script finds the last roundup by its title in Slack, so keep the words
   "Charity newsletter roundup for" if you edit one. With none in the last 35 days, it covers
   the last 7 (`MEL_DIGEST_LOOKBACK_DAYS`). Until Dec 2026 it covered newsletters *dated* in the
   last 7 days, and lost some whenever a job ran late.
 - **The digest** groups by organisation, links each org to its "view in browser" email, and
-  is scoped to each org's **own** news — a recommender/regranter's grantee wins are excluded.
+  is scoped to each org's **own** news. The test is who an item is for. New evaluation work
+  that's part of the org's programme and worth knowing outside its donor audience goes in, such
+  as an evaluation, a changed recommendation or a visit to a charity it assesses. Marketing
+  meant to get donors to move money stays out, such as appeals, matched giving and the wins of
+  charities it recommends or funds. The rule is `DIGEST_SYSTEM` in `newsletter_digest.py`.
+  Each org gets its own Claude call, which reads its emails in full.
   Messages are prefixed with 🤖 so staff know they're automated. Each channel gets a one-line
   "Charity newsletter roundup" message with the org sections in its thread (split into
   replies under Slack's ~4,000-character limit).
@@ -304,9 +309,9 @@ message or an issue here.**
   version from the account and campaign ids in the unsubscribe link, and Mailchimp's
   subscriber id (`e=`) is stripped from links so they open the generic copy, not AIM's own.
   Wix links lose their contact id the same way.
-- **Anthropic rate limit:** the org is on a tight 10,000 input-tokens/min tier, so the
-  scripts cap input sizes and the SDK backs off/retries. A backlog processes a bit slowly;
-  raising the API tier removes the throttle.
+- **Anthropic rate limit:** 5 million input tokens a minute for Sonnet as of Dec 2026, far more
+  than these jobs use. The intakes still cap input sizes from when it was 10,000; the SDK backs
+  off and retries if a limit is hit.
 - **Anthropic credit:** the API account is prepaid. When the balance runs out, every summary
   fails with "Your credit balance is too low" and the intakes go red. Top up at
   console.anthropic.com (Settings → Billing; turning on auto-reload stops it happening again),

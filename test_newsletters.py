@@ -123,7 +123,7 @@ class LastRoundup(unittest.TestCase):
         self.assertEqual(last["at"], POSTED)
         self.assertIn("<https://a.example/?a=1&b=2|", last["text"])
         self.assertNotIn("c.example", last["text"])
-        self.assertNotIn("d.example", last["text"])  # typed by hand, not posted by the app
+        self.assertIn("<https://d.example|D>", last["text"])  # typed by hand from the same account
         self.assertEqual(last["files"], {"bnewspdf"})
 
     def test_none_yet(self):
@@ -134,6 +134,38 @@ class LastRoundup(unittest.TestCase):
         with mock.patch.object(mel, "_slack_paginate", return_value={"ok": False, "error": "not_in_channel"}):
             with self.assertRaises(mel.SlackCallError):
                 digest.last_roundup("C1")
+
+
+class Bullets(unittest.TestCase):
+    def ask(self, email, *replies):
+        """One org's bullets and the messages sent, with Claude giving these replies."""
+        client = mock.Mock()
+        client.messages.create.side_effect = [
+            mock.Mock(content=[mock.Mock(type="text", text=t)]) for t in replies]
+        g = {"rows": [{"Subject": "Hi", "Date": "2026-12-21", "Raw email": email}]}
+        with mock.patch.dict("sys.modules", anthropic=mock.Mock(Anthropic=mock.Mock(return_value=client))):
+            bullets = digest.org_bullets("Pillow", g, "key", "model")
+        return bullets, [c.kwargs["messages"][0]["content"] for c in client.messages.create.call_args_list]
+
+    def test_reads_the_whole_email_without_links(self):
+        email = "<https://track.example/" + "x" * 9000 + "> " + "Long story. " * 700 + "The news is at the end."
+        bullets, (message,) = self.ask(email, '["News"]')
+        self.assertEqual(bullets, ["News"])
+        self.assertIn("The news is at the end.", message)
+        self.assertNotIn("track.example", message)
+
+    def test_nothing_to_report(self):
+        self.assertEqual(self.ask("Please give. " * 90, "[]")[0], [])
+        self.assertEqual(self.ask(""), ([], []))  # nothing to read, so Claude isn't asked
+        self.assertEqual(self.ask("View this email in your browser", "There's no content.")[0], [])
+
+    def test_short_email_is_still_read(self):
+        self.assertEqual(self.ask("We're hiring a kite tester.", '["Hiring a kite tester."]')[0], ["Hiring a kite tester."])
+
+    def test_garbled_reply_is_asked_again_then_stops_the_run(self):
+        self.assertEqual(self.ask("Some news. " * 90, "Sorry", '```json\n["News"]\n```')[0], ["News"])
+        with self.assertRaises(ValueError):
+            self.ask("Some news. " * 90, "Sorry", '["unfinished')
 
 
 if __name__ == "__main__":
