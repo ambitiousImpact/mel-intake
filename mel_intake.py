@@ -16,6 +16,7 @@ Secrets come from the environment (e.g. GitHub Actions secrets) or, if present,
 """
 
 import argparse
+import base64
 import json
 import logging
 import os
@@ -483,7 +484,7 @@ def is_contentless(raw: str) -> bool:
 
 
 def clean_public_link(url: str) -> str:
-    """Drop the subscriber id (e=...) Mailchimp adds to its web-version links.
+    """Drop AIM's subscriber id from a web-version link, for Mailchimp (e=...) and Wix.
 
     With it, the page is AIM's own subscriber copy of the email; without it, it's the generic
     web version, which is what a link shared in Slack should open.
@@ -491,6 +492,17 @@ def clean_public_link(url: str) -> str:
     if not url:
         return ""
     u = urllib.parse.urlparse(url)
+    # Wix: <site>/so/tr/<email id>/c?w=<signature>.<target and contact id>. The web version is the
+    # part before "/c", as long as that's where the link leads.
+    wix = re.fullmatch(r"(/so/tr/[0-9a-f-]{36})/c", u.path)
+    if wix:
+        page = urllib.parse.urlunparse((u.scheme, u.netloc, wix.group(1), "", "", ""))
+        try:
+            payload = urllib.parse.parse_qs(u.query)["w"][0].split(".")[1]
+            target = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["u"]
+        except (KeyError, IndexError, ValueError, TypeError):
+            return url
+        return page if target == page else url
     host = u.netloc.lower()
     if host == "mailchi.mp" or host == "campaign-archive.com" or host.endswith(".campaign-archive.com"):
         query = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True) if k != "e"]

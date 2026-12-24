@@ -4,6 +4,8 @@ made up.
 Run with: python3 -m unittest
 """
 
+import base64
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -44,6 +46,25 @@ class MatchCharity(unittest.TestCase):
         self.assertEqual(mel.match_charity("Something else", "TAP", CHARITIES), "tap")
         self.assertIsNone(mel.match_charity(None, None, CHARITIES))
         self.assertIsNone(mel.match_charity("TAP", None, []))
+
+
+class PublicLink(unittest.TestCase):
+    page = "https://pillow.example/so/tr/00000000-0000-4000-8000-000000000000"
+
+    def wix(self, target):
+        payload = base64.urlsafe_b64encode(json.dumps({"u": target, "c": "contact"}).encode()).decode().rstrip("=")
+        return f"{self.page}/c?w=signature.{payload}"
+
+    def test_wix_link_loses_the_contact(self):
+        self.assertEqual(mel.clean_public_link(self.wix(self.page)), self.page)
+        self.assertEqual(mel.clean_public_link(self.page), self.page)
+
+    def test_wix_link_to_another_page_is_left_alone(self):
+        for url in (self.wix("https://pillow.example/blog"), f"{self.page}/c?w=broken", f"{self.page}/c"):
+            self.assertEqual(mel.clean_public_link(url), url)
+
+    def test_mailchimp_link_loses_the_subscriber(self):
+        self.assertEqual(mel.clean_public_link("https://mailchi.mp/abc/news?e=123"), "https://mailchi.mp/abc/news")
 
 
 POSTED = datetime(2026, 12, 14, 17, 0, tzinfo=timezone.utc)

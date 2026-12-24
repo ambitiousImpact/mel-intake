@@ -303,6 +303,7 @@ message or an issue here.**
 - **Web-version links:** Mailchimp emails without a "view in browser" link get their web
   version from the account and campaign ids in the unsubscribe link, and Mailchimp's
   subscriber id (`e=`) is stripped from links so they open the generic copy, not AIM's own.
+  Wix links lose their contact id the same way.
 - **Anthropic rate limit:** the org is on a tight 10,000 input-tokens/min tier, so the
   scripts cap input sizes and the SDK backs off/retries. A backlog processes a bit slowly;
   raising the API tier removes the throttle.
